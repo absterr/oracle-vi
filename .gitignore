@@ -1,0 +1,4 @@
+launch.log
+
+.env*
+!.env.example
