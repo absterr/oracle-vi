@@ -1,10 +1,6 @@
 #!/bin/bash
 # Generate and send a system and service health report via Telegram.
-
-# Required env: TELEGRAM_CHAT_ID TELEGRAM_TOKEN
-: "${TELEGRAM_CHAT_ID:?set TELEGRAM_CHAT_ID (Chat ID for the telegram chat bot)}"
-: "${TELEGRAM_TOKEN:?set TELEGRAM_TOKEN (Telegram bot HTTP API token)}"
-
+# Required env: TELEGRAM_CHAT_ID, TELEGRAM_TOKEN
 
 set -eu
 set -a; . /home/ubuntu/monitor/.env; set +a
