@@ -1,6 +1,6 @@
-# Oracle Cloud Always Free ARM VM + n8n
+# Oracle Cloud Always Free ARM VM + n8n + Postgres
 
-Provision an Always Free Ampere A1 VM (2 OCPU / 12 GB, Ubuntu 24.04 aarch64) on Oracle Cloud Infrastructure (OCI), even when the console says "out of capacity", then run n8n behind Caddy (HTTPS) with a Neon Postgres database.
+Provision an Always Free Ampere A1 VM (2 OCPU / 12 GB, Ubuntu 24.04 aarch64) on Oracle Cloud Infrastructure (OCI), even when the console says "out of capacity", then run n8n behind Caddy (HTTPS) with a self-hosted Postgres 18 that can also serve other projects.
 
 Tested on: Frankfurt region, December 2026. Re-check limits and UI against Oracle's docs, they change.
 
@@ -17,7 +17,6 @@ Tested on: Frankfurt region, December 2026. Re-check limits and UI against Oracl
 
 - OCI account (Free Tier), a domain or free DuckDNS subdomain.
 - A machine with bash, and [uv](https://docs.astral.sh/uv/) (or [pip](https://pip.pypa.io/en/stable/)).
-- A Neon Postgres database (free) if using n8n.
 
 ## 1. Network (do this before the instance)
 
@@ -28,6 +27,7 @@ Creating the VCN inside the instance form left the public IP toggle disabled. Cr
     - Source CIDR `0.0.0.0/0`, protocol TCP, destination port `80`
     - Same, destination port `443`
     - Leave source port range blank. Do not use a range like `80-443`.
+    - Keep **Stateless** off (stateful rules need no matching egress rule).
     - SSH (22) is already allowed by default.
 
 ## 2. OCI CLI and API key
@@ -138,7 +138,13 @@ sudo netfilter-persistent save
 
 Confirm password SSH is off: `sudo sshd -T | grep -i passwordauthentication` should say `no`.
 
-## 8. n8n + Caddy
+## 8. n8n and Caddy files
+
+Postgres lives in its own stack (step 9) and n8n reaches it over a shared Docker network. Create the network first:
+
+```bash
+docker network create --subnet 172.30.0.0/24 db
+```
 
 `~/n8n/Caddyfile`:
 
@@ -148,14 +154,15 @@ n8n.example.duckdns.org {
 }
 ```
 
-`~/n8n/compose.yaml`:
+`~/n8n/compose.yaml` (pin the n8n version, check the latest release notes before bumping it):
 
 ```yaml
 services:
     n8n:
-        image: docker.n8n.io/n8nio/n8n
+        image: docker.n8n.io/n8nio/n8n:3.4.3
         restart: unless-stopped
         env_file: .env
+        networks: [default, db]
         environment:
             N8N_HOST: ${DOMAIN}
             N8N_PROTOCOL: https
@@ -173,6 +180,9 @@ services:
 volumes:
     n8n_data:
     caddy_data:
+networks:
+    db:
+        external: true
 ```
 
 `~/n8n/.env` (`chmod 600 .env`, no quotes around values, `DOMAIN` has no `https://`):
@@ -181,14 +191,13 @@ volumes:
 DOMAIN=n8n.example.duckdns.org
 N8N_ENCRYPTION_KEY=<openssl rand -hex 32, or your existing key when migrating>
 DB_TYPE=postgresdb
-DB_POSTGRESDB_HOST=<neon host>
+DB_POSTGRESDB_HOST=postgres
 DB_POSTGRESDB_PORT=5432
-DB_POSTGRESDB_DATABASE=<db>
+DB_POSTGRESDB_DATABASE=n8n
 DB_POSTGRESDB_SCHEMA=public
-DB_POSTGRESDB_USER=<user>
-DB_POSTGRESDB_PASSWORD=<password>
-DB_POSTGRESDB_SSL_ENABLED=true
-DB_PING_TIMEOUT_MS=10000
+DB_POSTGRESDB_USER=n8n
+DB_POSTGRESDB_PASSWORD=<n8n role password from step 9>
+DB_POSTGRESDB_SSL_ENABLED=false
 EXECUTIONS_DATA_PRUNE=true
 EXECUTIONS_DATA_MAX_AGE=72
 EXECUTIONS_DATA_SAVE_ON_SUCCESS=none
@@ -196,27 +205,191 @@ N8N_DIAGNOSTICS_ENABLED=false
 GENERIC_TIMEZONE=<your/timezone>
 ```
 
-Start:
+Start only Caddy for now. It requests the HTTPS certificate that Postgres will reuse:
+
+```bash
+cd ~/n8n && docker compose up -d caddy
+docker compose logs caddy | tail -20    # certificate issued?
+```
+
+## 9. Postgres
+
+One Postgres server can hold many databases. Give each app its own role and database. `postgres` is the admin account, apps should not use it.
+
+Open port 5432 in the OCI security list (same as step 1: TCP, stateful, destination port `5432`) and in the OS firewall (above the REJECT rule) only if you need access from outside the VM.
+
+```
+~/postgres/
+├── .env
+├── compose.yaml
+├── pg_hba.conf
+├── cert-sync.sh
+├── backup.sh
+└── certs/        (created by cert-sync.sh)
+```
+
+`~/postgres/.env` (`chmod 600 .env`):
+
+```
+POSTGRES_PASSWORD=<openssl rand -hex 16>
+```
+
+`~/postgres/compose.yaml`. To keep Postgres off the public internet, change the port mapping to `127.0.0.1:5432:5432`:
+
+```yaml
+services:
+    postgres:
+        image: postgres:18
+        restart: unless-stopped
+        environment:
+            POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+        command: >
+            postgres -c ssl=on
+            -c ssl_cert_file=/certs/server.crt
+            -c ssl_key_file=/certs/server.key
+            -c hba_file=/etc/postgresql/pg_hba.conf
+        ports: ["0.0.0.0:5432:5432"]
+        volumes:
+            - postgres_data:/var/lib/postgresql
+            - ./certs:/certs:ro
+            - ./pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
+        networks: [db]
+volumes:
+    postgres_data:
+networks:
+    db:
+        external: true
+```
+
+The data path `/var/lib/postgresql` is correct for the Postgres 18 image.
+
+`~/postgres/pg_hba.conf` (containers on the `db` network may skip TLS, everyone else must use it):
+
+```
+local   all all               trust
+host    all all 172.30.0.0/24 scram-sha-256
+hostssl all all all           scram-sha-256
+```
+
+`~/postgres/cert-sync.sh` copies the certificate Caddy obtained for your domain:
+
+```bash
+#!/bin/bash
+set -eu
+cd /home/ubuntu/postgres
+domain=$(grep '^DOMAIN=' /home/ubuntu/n8n/.env | cut -d= -f2)
+dir=/data/caddy/certificates/acme-v02.api.letsencrypt.org-directory/$domain
+mkdir -p certs
+for ext in crt key; do
+  docker compose -f /home/ubuntu/n8n/compose.yaml cp caddy:$dir/$domain.$ext certs/server.$ext
+done
+chown 999:999 certs/server.*
+chmod 600 certs/server.key
+```
+
+Start it:
+
+```bash
+cd ~/postgres
+chmod 644 pg_hba.conf && chmod +x cert-sync.sh backup.sh
+sudo ./cert-sync.sh
+docker compose up -d
+```
+
+Create the role and database for n8n. Do not paste several psql statements at once, `\password` swallows the rest of the line:
+
+```bash
+docker compose exec postgres psql -U postgres -c 'CREATE ROLE n8n LOGIN' -c 'CREATE DATABASE n8n OWNER n8n' -c 'REVOKE CONNECT ON DATABASE n8n FROM PUBLIC'
+docker compose exec postgres psql -U postgres -c '\password n8n'     # paste a new openssl rand -hex 24, store it in a password manager
+```
+
+Keep the certificate current. Run `sudo crontab -e` and add:
+
+```
+0 3 * * 1 /home/ubuntu/postgres/cert-sync.sh && docker compose -f /home/ubuntu/postgres/compose.yaml exec -T postgres psql -U postgres -c 'SELECT pg_reload_conf()'
+```
+
+Adding another app later:
+
+```bash
+docker compose exec postgres psql -U postgres -c 'CREATE ROLE myapp LOGIN' -c 'CREATE DATABASE myapp OWNER myapp' -c 'REVOKE CONNECT ON DATABASE myapp FROM PUBLIC'
+docker compose exec postgres psql -U postgres -c '\password myapp'
+```
+
+A dev copy of a database: `CREATE DATABASE myapp_dev TEMPLATE myapp OWNER myapp;` (the source must have no active connections).
+
+**Known issue:** from outside the VM, connections to port 5432 time out even with the OCI and OS rules in place. The cause was not found. Before relying on external access, also check which source address Postgres sees for outside clients, because the `172.30.0.0/24` rule above allows non-TLS logins.
+
+## 10. Start n8n
+
+If you are migrating from Neon, do step 11 first.
 
 ```bash
 cd ~/n8n && docker compose up -d
 docker compose ps
-docker compose logs caddy | tail -20    # Caddy certificate issued?
+docker compose logs n8n | tail -30
 ```
 
 Ctrl+C only stops `logs -f`. Containers run on, and `restart: unless-stopped` brings them back after a reboot.
 
-Migrating from another n8n: keep the same `N8N_ENCRYPTION_KEY` and database, and stop the old instance first so two instances don't both run triggers. `N8N_WEBHOOK_URL` needs a recent n8n (older versions use `WEBHOOK_URL`).
+## 11. Migrating an existing n8n from Neon (optional)
 
-## 9. Maintenance
+Keep the same `N8N_ENCRYPTION_KEY`. Stop n8n first so nothing writes during the dump and two instances don't both run triggers. This copies workflows, credentials, users and settings, and leaves run history behind. `N8N_WEBHOOK_URL` needs a recent n8n (older versions use `WEBHOOK_URL`).
 
 ```bash
-cd ~/n8n && docker compose pull && docker compose up -d   # update (back up the DB first)
-df -h / && docker system df                               # disk
+cd ~/n8n && docker compose stop n8n
+umask 077
+read -rsp 'Neon direct URL: ' NEON_URL; echo       # direct (non-pooled) connection string
+docker run --rm postgres:18 pg_dump -Fc --exclude-table-data='execution_*' "$NEON_URL" > ~/n8n.dump && echo OK
 ```
 
+Use the Postgres major version that Neon runs (`SELECT version()`). Then restore into the empty `n8n` database:
+
+```bash
+cd ~/postgres
+docker compose exec -T postgres pg_restore -U n8n -d n8n --no-owner --no-privileges --exit-on-error < ~/n8n.dump && echo OK
+```
+
+Start n8n (step 10) and check that workflows and credentials are present. Rollback: restore your old `compose.yaml` and `.env` and start n8n again, while the old database still exists.
+
+## 12. Backups
+
+Postgres has no automatic backups. `~/postgres/backup.sh` dumps every database and the roles, and keeps 7 days:
+
+```bash
+#!/bin/bash
+set -eu
+umask 077
+cd /home/ubuntu/postgres
+mkdir -p backups
+day=$(date +%F)
+docker compose exec -T postgres pg_dumpall -U postgres --globals-only > backups/globals-$day.sql
+for db in $(docker compose exec -T postgres psql -U postgres -Atc "select datname from pg_database where not datistemplate and datname<>'postgres'"); do
+  docker compose exec -T postgres pg_dump -U postgres -Fc "$db" > backups/$db-$day.dump
+done
+find backups -type f -mtime +7 -delete
+```
+
+Run it once, then schedule it (`crontab -e` as `ubuntu`, not root):
+
+```
+30 2 * * * /home/ubuntu/postgres/backup.sh
+```
+
+These dumps share the VM's disk. Also take a boot volume backup, and copy dumps off the VM.
+
+## 13. Maintenance
+
+```bash
+cd ~/n8n && docker compose pull && docker compose up -d   # after bumping the pinned n8n version (back up first)
+cd ~/postgres && docker compose pull && docker compose up -d   # minor Postgres updates
+df -h / && docker system df                               # disk
+docker compose exec postgres psql -U postgres -c '\l+'    # database sizes
+```
+
+- A new Postgres major version needs a dump and restore, not just a pull.
 - Create a boot volume backup (Console > Boot volumes > Backups). Five are free.
-- Keep `N8N_ENCRYPTION_KEY` and DB credentials in a password manager, not only on the VM.
+- Keep `N8N_ENCRYPTION_KEY` and all database passwords in a password manager, not only on the VM.
 - Check the instance's Monitoring graphs weekly for the idle-reclaim thresholds.
 - Use a strong unique n8n password. The login page is public.
 
@@ -232,7 +405,11 @@ df -h / && docker system df                               # disk
 | 80/443 unreachable though security list allows them               | iptables rules inserted after the REJECT rule (step 7).                                   |
 | 502 in Caddy logs right after start                               | n8n still starting. Scanner noise (`/.env`, `/wp-admin`) is normal on a public IP.        |
 | `--debug` makes the script treat every error as a retry           | Debug output contains words matched by the retry pattern. Don't leave it on.              |
+| `pg_restore: database "n8n" does not exist`                       | The `CREATE DATABASE` statement did not run. Create it (step 9), then restore again.      |
+| Statements after `\password` in psql are ignored                  | `\password` takes the rest of the line. Run it on its own, or use separate `-c` options.  |
+| `network db declared as external, but could not be found`         | `docker network create --subnet 172.30.0.0/24 db` (step 8).                               |
+| Port 5432 times out from outside the VM                           | Unresolved, see the known issue in step 9.                                                |
 
 ## Do not commit
 
-`~/.oci/` (config and API key), SSH private keys, `.env`, `launch.log` (may contain OCIDs), and your instance IP.
+`~/.oci/` (config and API key), SSH private keys, every `.env` (`~/n8n` and `~/postgres`), `~/postgres/certs/`, `~/postgres/backups/`, database dumps, `launch.log` (may contain OCIDs), and your instance IP.
