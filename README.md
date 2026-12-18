@@ -1,6 +1,6 @@
 # Oracle Cloud Always Free ARM VM + n8n + Postgres
 
-Provision an Always Free Ampere A1 VM (2 OCPU / 12 GB, Ubuntu 24.04 aarch64) on Oracle Cloud Infrastructure (OCI), even when the console says "out of capacity", then run n8n behind Caddy (HTTPS) with a self-hosted Postgres 18 that can also serve other projects.
+Provision an Always Free Ampere A1 VM (2 OCPU / 12 GB, Ubuntu 24.04 aarch64) on Oracle Cloud Infrastructure (OCI), even when the console says "out of capacity", then run n8n behind Caddy (HTTPS) with a self-hosted Postgres 18 that can also serve other projects, plus Telegram alerts and a daily status report.
 
 Tested on: Frankfurt region, December 2026. Re-check limits and UI against Oracle's docs, they change.
 
@@ -17,6 +17,7 @@ Tested on: Frankfurt region, December 2026. Re-check limits and UI against Oracl
 
 - OCI account (Free Tier), a domain or free DuckDNS subdomain.
 - A machine with bash, and [uv](https://docs.astral.sh/uv/) (or [pip](https://pip.pypa.io/en/stable/)).
+- A Telegram account (for alerts and reports, step 14).
 
 ## 1. Network (do this before the instance)
 
@@ -340,17 +341,19 @@ Keep the same `N8N_ENCRYPTION_KEY`. Stop n8n first so nothing writes during the 
 cd ~/n8n && docker compose stop n8n
 umask 077
 read -rsp 'Neon direct URL: ' NEON_URL; echo       # direct (non-pooled) connection string
-docker run --rm postgres:18 pg_dump -Fc --exclude-table-data='execution_*' "$NEON_URL" > ~/n8n.dump && echo OK
+docker run --rm postgres:18 pg_dump -Fc --exclude-table-data='execution_*' "$NEON_URL" > ~/n8n/n8n.dump && echo OK
 ```
 
 Use the Postgres major version that Neon runs (`SELECT version()`). Then restore into the empty `n8n` database:
 
 ```bash
 cd ~/postgres
-docker compose exec -T postgres pg_restore -U n8n -d n8n --no-owner --no-privileges --exit-on-error < ~/n8n.dump && echo OK
+docker compose exec -T postgres pg_restore -U n8n -d n8n --no-owner --no-privileges --exit-on-error < ~/n8n/n8n.dump && echo OK
 ```
 
 Start n8n (step 10) and check that workflows and credentials are present. Rollback: restore your old `compose.yaml` and `.env` and start n8n again, while the old database still exists.
+
+Keep the dump until nightly backups are confirmed and n8n has been stable for a few days, then delete it. Do not keep it in `~/postgres/backups/`, `backup.sh` deletes files there after 7 days.
 
 ## 12. Backups
 
@@ -393,23 +396,184 @@ docker compose exec postgres psql -U postgres -c '\l+'    # database sizes
 - Check the instance's Monitoring graphs weekly for the idle-reclaim thresholds.
 - Use a strong unique n8n password. The login page is public.
 
+## 14. Telegram alerts
+
+Alerts and reports go to a Telegram bot. The token stays on the VM and in n8n credentials only.
+
+1. Create a bot with @BotFather (`/newbot`) and send it any message.
+2. Get your chat ID (the prompt hides the token):
+
+    ```bash
+    read -rsp 'Bot token: ' T; echo
+    curl -s "https://api.telegram.org/bot$T/getUpdates"
+    ```
+
+    Look for `"chat":{"id":...`. An empty result means the bot hasn't seen a message yet.
+
+3. Store both for the VM scripts (`chmod 600`, no quotes):
+
+    ```bash
+    mkdir -p ~/monitor && cd ~/monitor && touch .env && chmod 600 .env
+    ```
+
+    `~/monitor/.env`:
+
+    ```
+    TELEGRAM_TOKEN=
+    TELEGRAM_CHAT_ID=
+    ```
+
+    Test:
+
+    ```bash
+    (set -a; . ~/monitor/.env; curl -s "https://api.telegram.org/bot$TELEGRAM_TOKEN/sendMessage" -d chat_id="$TELEGRAM_CHAT_ID" -d text="test from enz-lab")
+    ```
+
+### Failed-run alerts (n8n error workflow)
+
+1. In n8n, create a workflow named `Error Handler`: **Error Trigger**, then a **Telegram** node (Send Message) with a credential holding the bot token and your chat ID.
+2. Message text:
+
+    ```
+    n8n failure: {{ $json.workflow.name }}
+    Node: {{ $json.execution.lastNodeExecuted }}
+    Error: {{ $json.execution.error.message }}
+    {{ $json.execution.url }}
+    ```
+
+3. Save and publish it.
+4. In each workflow that matters: **Options > Settings > Error workflow**, select `Error Handler`, save.
+
+The Error Trigger only fires for automatic runs (schedule, webhook), not manual runs from the editor. To test, use a published throwaway workflow with a Webhook trigger and a Stop and Error node. Untested so far.
+
+## 15. Daily report and `/report`
+
+```
+~/monitor/
+├── .env
+├── report.sh
+└── bot.py
+```
+
+`~/monitor/report.sh` sends CPU load, memory, disk, container status, failed runs (24h), database sizes and per-container usage. It runs outside n8n, so it works when n8n is broken. Failed runs count `error` and `crashed` in `execution_entity`.
+
+```bash
+#!/bin/bash
+set -eu
+set -a; . /home/ubuntu/monitor/.env; set +a
+pg() { docker compose -f /home/ubuntu/postgres/compose.yaml exec -T postgres psql -U postgres -d n8n -Atc "$1"; }
+
+msg=$(
+  echo "<b>enz-lab report</b> $(date '+%F %H:%M %Z')"
+  echo
+  echo "<b>System</b>"
+  echo "• Load (1/5/15 min): $(cut -d' ' -f1-3 /proc/loadavg) on $(nproc) cores"
+  free -m | awk '/Mem:/ {printf "• Memory: %.1f / %.1f GiB\n", $3/1024, $2/1024}'
+  df -h --output=used,size,pcent / | awk 'NR==2 {print "• Disk: " $1 " / " $2 " (" $3 ")"}'
+  echo
+  echo "<b>Containers</b>"
+  docker ps -a --format '• {{.Names}}: {{.Status}}'
+  echo
+  echo "<b>n8n</b>"
+  echo "• Failed runs (24h): $(pg "select count(*) from execution_entity where status in ('error','crashed') and \"deletedAt\" is null and \"stoppedAt\" > now() - interval '24 hours'")"
+  echo
+  echo "<b>Database sizes</b>"
+  pg "select '• ' || datname || ': ' || pg_size_pretty(pg_database_size(datname)) from pg_database where not datistemplate"
+  echo
+  echo "<b>Container usage</b>"
+  docker stats --no-stream --format '{{.Name}}|{{.CPUPerc}}|{{.MemUsage}}' |
+    awk -F'|' '{print "• " $1; print "   – CPU: " $2; print "   – Memory: " $3}'
+  echo
+  echo "Send /report to get this again"
+)
+
+curl -fsS "https://api.telegram.org/bot$TELEGRAM_TOKEN/sendMessage" \
+  -d chat_id="$TELEGRAM_CHAT_ID" -d parse_mode=HTML --data-urlencode text="$msg" > /dev/null
+```
+
+```bash
+chmod 700 ~/monitor/report.sh
+```
+
+Schedule it daily at 06:00 UTC (the VM runs UTC, so this is 07:00 in Nigeria), in the `ubuntu` crontab (`crontab -e`):
+
+```
+0 6 * * * /home/ubuntu/monitor/report.sh
+```
+
+`~/monitor/bot.py` listens for `/report` from your chat (long polling) and runs the script. It ignores other chats and discards commands sent while it was down. Long polling does not work while a webhook is set on the bot (check with `getWebhookInfo`, the `url` should be empty).
+
+```python
+#!/usr/bin/env python3
+import json, os, subprocess, urllib.parse, urllib.request
+
+TOKEN = os.environ["TELEGRAM_TOKEN"]
+CHAT = int(os.environ["TELEGRAM_CHAT_ID"])
+URL = f"https://api.telegram.org/bot{TOKEN}/getUpdates"
+
+# discard anything sent while the service was down
+with urllib.request.urlopen(URL, urllib.parse.urlencode({"offset": -1}).encode(), timeout=10) as r:
+    last = json.load(r)["result"]
+offset = last[-1]["update_id"] + 1 if last else 0
+
+while True:
+    body = urllib.parse.urlencode(
+        {"offset": offset, "timeout": 50, "allowed_updates": json.dumps(["message"])}
+    ).encode()
+    # client timeout must exceed Telegram's long-poll timeout
+    with urllib.request.urlopen(URL, body, timeout=60) as r:
+        updates = json.load(r)["result"]
+    for u in updates:
+        offset = u["update_id"] + 1
+        m = u.get("message", {})
+        if m.get("chat", {}).get("id") == CHAT and m.get("text", "").split("@")[0] == "/report":
+            subprocess.run(["/home/ubuntu/monitor/report.sh"], timeout=120)
+```
+
+`/etc/systemd/system/report-bot.service` (edit with `sudoedit`, which uses your own editor config, set `export EDITOR=nvim` in `~/.bashrc`):
+
+```ini
+[Unit]
+Description=Telegram report bot
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+User=ubuntu
+EnvironmentFile=/home/ubuntu/monitor/.env
+ExecStart=/usr/bin/python3 /home/ubuntu/monitor/bot.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```bash
+sudo systemctl daemon-reload && sudo systemctl enable --now report-bot
+systemctl status report-bot --no-pager
+journalctl -u report-bot -n 20 --no-pager    # logs
+```
+
 ## Troubleshooting
 
-| Symptom                                                           | Cause / fix                                                                               |
-| ----------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
-| `Out of capacity for shape VM.Standard.A1.Flex`                   | Normal. Use the retry script, try all ADs, try different times of day.                    |
-| `CannotParseRequest` (400)                                        | Check `--compartment-id` is the **tenancy** OCID (`ocid1.tenancy...`), not the user OCID. |
-| CLI `FileNotFoundError ... <path to your private keyfile> # TODO` | Replace the `key_file=` placeholder in `~/.oci/config`.                                   |
-| "Permissions too open" warning                                    | `chmod 600 ~/.oci/config`                                                                 |
-| Public IPv4 toggle greyed out in console                          | Create the VCN first (step 1), then select the existing public subnet.                    |
-| 80/443 unreachable though security list allows them               | iptables rules inserted after the REJECT rule (step 7).                                   |
-| 502 in Caddy logs right after start                               | n8n still starting. Scanner noise (`/.env`, `/wp-admin`) is normal on a public IP.        |
-| `--debug` makes the script treat every error as a retry           | Debug output contains words matched by the retry pattern. Don't leave it on.              |
-| `pg_restore: database "n8n" does not exist`                       | The `CREATE DATABASE` statement did not run. Create it (step 9), then restore again.      |
-| Statements after `\password` in psql are ignored                  | `\password` takes the rest of the line. Run it on its own, or use separate `-c` options.  |
-| `network db declared as external, but could not be found`         | `docker network create --subnet 172.30.0.0/24 db` (step 8).                               |
-| Port 5432 times out from outside the VM                           | Unresolved, see the known issue in step 9.                                                |
+| Symptom                                                           | Cause / fix                                                                                                                       |
+| ----------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| `Out of capacity for shape VM.Standard.A1.Flex`                   | Normal. Use the retry script, try all ADs, try different times of day.                                                            |
+| `CannotParseRequest` (400)                                        | Check `--compartment-id` is the **tenancy** OCID (`ocid1.tenancy...`), not the user OCID.                                         |
+| CLI `FileNotFoundError ... <path to your private keyfile> # TODO` | Replace the `key_file=` placeholder in `~/.oci/config`.                                                                           |
+| "Permissions too open" warning                                    | `chmod 600 ~/.oci/config`                                                                                                         |
+| Public IPv4 toggle greyed out in console                          | Create the VCN first (step 1), then select the existing public subnet.                                                            |
+| 80/443 unreachable though security list allows them               | iptables rules inserted after the REJECT rule (step 7).                                                                           |
+| 502 in Caddy logs right after start                               | n8n still starting. Scanner noise (`/.env`, `/wp-admin`) is normal on a public IP.                                                |
+| `--debug` makes the script treat every error as a retry           | Debug output contains words matched by the retry pattern. Don't leave it on.                                                      |
+| `pg_restore: database "n8n" does not exist`                       | The `CREATE DATABASE` statement did not run. Create it (step 9), then restore again.                                              |
+| Statements after `\password` in psql are ignored                  | `\password` takes the rest of the line. Run it on its own, or use separate `-c` options.                                          |
+| `network db declared as external, but could not be found`         | `docker network create --subnet 172.30.0.0/24 db` (step 8).                                                                       |
+| Port 5432 times out from outside the VM                           | Unresolved, see the known issue in step 9.                                                                                        |
+| `/report` gets no reply                                           | `systemctl status report-bot`, then `journalctl -u report-bot -n 20`. A webhook set on the bot blocks polling (`getWebhookInfo`). |
+| `sudo nvim` ignores your config                                   | It runs as root, which has its own config. Use `sudoedit` with `EDITOR=nvim` set.                                                 |
 
 ## Do not commit
 
-`~/.oci/` (config and API key), SSH private keys, every `.env` (`~/n8n` and `~/postgres`), `~/postgres/certs/`, `~/postgres/backups/`, database dumps, `launch.log` (may contain OCIDs), and your instance IP.
+`~/.oci/` (config and API key), SSH private keys, every `.env` (`~/n8n`, `~/postgres` and `~/monitor`), the Telegram bot token and chat ID, `~/postgres/certs/`, `~/postgres/backups/`, database dumps (including `~/n8n/n8n.dump`), `launch.log` (may contain OCIDs), and your instance IP.
