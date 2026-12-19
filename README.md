@@ -6,10 +6,18 @@ Tested on: Frankfurt region, December 2026. Re-check limits and UI against Oracl
 
 ## Status
 
-- Working: VM, n8n (3.4.3) behind a shared Caddy, self-hosted Postgres used by n8n, nightly backups script, daily Telegram report and `/report` command.
-- Set up, not confirmed: error workflow that sends failed runs to Telegram.
-- Not working yet: connecting to Postgres from outside the VM (see [Postgres](docs/postgres.md#known-issue-no-access-from-outside-the-vm)). Connections from other containers on the VM work.
-- Not done yet: workflow timeouts, health check with an outside monitor, database browser UI.
+- **Working**
+    - VM and n8n (3.4.3) behind a shared Caddy instance.
+    - Self-hosted Postgres used by n8n.
+    - Nightly backup script.
+    - Daily Telegram report and `/report` command.
+    - Error workflow that sends failed executions to Telegram.
+    - External Postgres access ([see documentation](docs/postgres.md#connecting-from-outside-the-vm)): TLS login and rejection rules tested from a laptop. No application role besides `n8n` exists yet, so no actual project has connected.
+
+- **Not done**
+    - Workflow timeouts.
+    - External health monitoring.
+    - Database browser UI.
 
 ## Guides
 
