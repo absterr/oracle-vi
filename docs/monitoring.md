@@ -17,10 +17,10 @@ Alerts and reports go to a Telegram bot. The token stays on the VM and in n8n cr
 3. Store both for the VM scripts (`chmod 600`, no quotes):
 
     ```bash
-    mkdir -p ~/monitor && cd ~/monitor && touch .env && chmod 600 .env
+    mkdir -p ~/ops/monitor && cd ~/ops/monitor && touch .env && chmod 600 .env
     ```
 
-    `~/monitor/.env`:
+    `~/ops/monitor/.env`:
 
     ```
     TELEGRAM_TOKEN=
@@ -30,15 +30,15 @@ Alerts and reports go to a Telegram bot. The token stays on the VM and in n8n cr
     Test:
 
     ```bash
-    (set -a; . ~/monitor/.env; curl -s "https://api.telegram.org/bot$TELEGRAM_TOKEN/sendMessage" -d chat_id="$TELEGRAM_CHAT_ID" -d text="test from enz-lab")
+    (set -a; . ~/ops/monitor/.env; curl -s "https://api.telegram.org/bot$TELEGRAM_TOKEN/sendMessage" -d chat_id="$TELEGRAM_CHAT_ID" -d text="test from enz-lab")
     ```
 
 ## Daily report
 
-Copy [`report.sh`](../report/report.sh) and [`bot.py`](../report/bot.py) from this repository into `~/monitor/` on the VM.
+Copy [`report.sh`](../report/report.sh) and [`bot.py`](../report/bot.py) from this repository into `~/ops/monitor/` on the VM.
 
 ```
-~/monitor/
+~/ops/monitor/
 ├── .env
 ├── report.sh
 └── bot.py
@@ -52,25 +52,26 @@ Copy [`report.sh`](../report/report.sh) and [`bot.py`](../report/bot.py) from th
 - Database sizes.
 - Per-container CPU and memory.
 
-It runs outside n8n, so it works when n8n is broken.
+It runs outside n8n, so it works when n8n is broken. It reads the database through `docker exec pg-main`, so it needs the [Postgres](postgres.md) container running under that name.
 
 ```bash
-chmod 700 ~/monitor/report.sh
-~/monitor/report.sh      # test run
+chmod 700 ~/ops/monitor/report.sh
+chmod 600 ~/ops/monitor/bot.py
+~/ops/monitor/report.sh      # test run
 ```
 
 Schedule it daily at 06:00 UTC (the VM runs UTC, so this is 07:00 in Nigeria), in the `ubuntu` crontab (`crontab -e`):
 
 ```
-0 6 * * * /home/ubuntu/monitor/report.sh
+0 6 * * * /home/ubuntu/ops/monitor/report.sh
 ```
 
 ## `/report` command
 
-`bot.py` listens for `/report` from your chat (long polling) and runs `report.sh`. It ignores other chats and discards commands sent while it was down. Long polling does not work while a webhook is set on the bot (check with `getWebhookInfo`, the `url` should be empty):
+`bot.py` listens for `/report` from your chat (long polling) and runs `report.sh`, which it finds next to itself. It ignores other chats and discards commands sent while it was down. Long polling does not work while a webhook is set on the bot (check with `getWebhookInfo`, the `url` should be empty):
 
 ```bash
-(set -a; . ~/monitor/.env; curl -s "https://api.telegram.org/bot$TELEGRAM_TOKEN/getWebhookInfo")
+(set -a; . ~/ops/monitor/.env; curl -s "https://api.telegram.org/bot$TELEGRAM_TOKEN/getWebhookInfo")
 ```
 
 Run it as a service. `/etc/systemd/system/report-bot.service` (edit with `sudoedit`):
@@ -83,8 +84,8 @@ Wants=network-online.target
 
 [Service]
 User=ubuntu
-EnvironmentFile=/home/ubuntu/monitor/.env
-ExecStart=/usr/bin/python3 /home/ubuntu/monitor/bot.py
+EnvironmentFile=/home/ubuntu/ops/monitor/.env
+ExecStart=/usr/bin/python3 /home/ubuntu/ops/monitor/bot.py
 Restart=always
 RestartSec=5
 

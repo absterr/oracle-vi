@@ -122,7 +122,7 @@ sudo netfilter-persistent save
 
 Confirm password SSH is off: `sudo sshd -T | grep -i passwordauthentication` should say `no`.
 
-Next: [n8n and Caddy](n8n.md).
+Next: [Proxy](proxy.md).
 
 ## 8. VM maintenance
 
