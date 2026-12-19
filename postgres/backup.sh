@@ -1,7 +1,7 @@
 #!/bin/bash
 set -eu
 umask 077
-cd /home/ubuntu/postgres
+cd "$(dirname "$0")"
 mkdir -p backups
 day=$(date +%F)
 docker compose exec -T postgres pg_dumpall -U postgres --globals-only > backups/globals-$day.sql

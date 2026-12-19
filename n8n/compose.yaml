@@ -1,26 +1,23 @@
+name: n8n
 services:
-    n8n:
-        image: docker.n8n.io/n8nio/n8n:3.4.3
-        restart: unless-stopped
-        env_file: .env
-        networks: [default, db]
-        environment:
-            N8N_HOST: ${DOMAIN}
-            N8N_PROTOCOL: https
-            N8N_WEBHOOK_URL: https://${DOMAIN}/
-            N8N_PROXY_HOPS: "1"
-        volumes:
-            - n8n_data:/home/node/.n8n
-    caddy:
-        image: caddy:2
-        restart: unless-stopped
-        ports: ["80:80", "443:443"]
-        volumes:
-            - ./Caddyfile:/etc/caddy/Caddyfile
-            - caddy_data:/data
+  n8n:
+    image: docker.n8n.io/n8nio/n8n:3.4.3
+    container_name: enz-n8n
+    networks: [db, proxy]
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      N8N_HOST: ${DOMAIN}
+      N8N_PROTOCOL: https
+      N8N_WEBHOOK_URL: https://${DOMAIN}/
+      N8N_PROXY_HOPS: "1"
+    volumes:
+      - n8n_data:/home/node/.n8n
 volumes:
-    n8n_data:
-    caddy_data:
+  n8n_data:
+    name: enz-n8n-data
 networks:
-    db:
-        external: true
+  db:
+    external: true
+  proxy:
+    external: true

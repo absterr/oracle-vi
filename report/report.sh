@@ -3,8 +3,9 @@
 # Required env: TELEGRAM_CHAT_ID, TELEGRAM_TOKEN
 
 set -eu
-set -a; . /home/ubuntu/monitor/.env; set +a
-pg() { docker compose -f /home/ubuntu/postgres/compose.yaml exec -T postgres psql -U postgres -d n8n -Atc "$1"; }
+cd "$(dirname "$0")"
+set -a; . ./.env; set +a
+pg() { docker exec pg-main psql -U postgres -d n8n -Atc "$1"; }
 
 msg=$(
   echo "<b>enz-lab report</b> $(date '+%F %H:%M %Z')"

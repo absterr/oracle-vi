@@ -1,22 +1,24 @@
 services:
-    postgres:
-        image: postgres:18
-        restart: unless-stopped
-        environment:
-            POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
-        command: >
-            postgres -c ssl=on
-            -c ssl_cert_file=/certs/server.crt
-            -c ssl_key_file=/certs/server.key
-            -c hba_file=/etc/postgresql/pg_hba.conf
-        ports: ["0.0.0.0:5432:5432"]
-        volumes:
-            - postgres_data:/var/lib/postgresql
-            - ./certs:/certs:ro
-            - ./pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
-        networks: [db]
+  postgres:
+    container_name: pg-main
+    image: postgres:18
+    restart: unless-stopped
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    command: >
+      postgres -c ssl=on
+      -c ssl_cert_file=/certs/server.crt
+      -c ssl_key_file=/certs/server.key
+      -c hba_file=/etc/postgresql/pg_hba.conf
+    ports: ["0.0.0.0:5432:5432"]
+    volumes:
+      - postgres_data:/var/lib/postgresql
+      - ./certs:/certs:ro
+      - ./pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
+    networks: [db]
 volumes:
-    postgres_data:
+  postgres_data:
+    name: pg-main-data
 networks:
-    db:
-        external: true
+  db:
+    external: true

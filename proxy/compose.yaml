@@ -1,0 +1,17 @@
+name: proxy
+services:
+  caddy:
+    image: caddy:2
+    container_name: caddy-main
+    restart: unless-stopped
+    ports: ["80:80", "443:443"]
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile
+      - caddy_data:/data
+    networks: [proxy]
+volumes:
+  caddy_data:
+    name: caddy-main-data
+networks:
+  proxy:
+    external: true

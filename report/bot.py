@@ -4,6 +4,7 @@ import json, os, subprocess, urllib.parse, urllib.request
 TOKEN = os.environ["TELEGRAM_TOKEN"]
 CHAT = int(os.environ["TELEGRAM_CHAT_ID"])
 URL = f"https://api.telegram.org/bot{TOKEN}/getUpdates"
+REPORT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "report.sh")
 
 with urllib.request.urlopen(
     URL, urllib.parse.urlencode({"offset": -1}).encode(), timeout=10
@@ -11,7 +12,6 @@ with urllib.request.urlopen(
     last = json.load(r)["result"]
 
 offset = last[-1]["update_id"] + 1 if last else 0
-
 while True:
     body = urllib.parse.urlencode(
         {"offset": offset, "timeout": 50, "allowed_updates": json.dumps(["message"])}
@@ -26,4 +26,4 @@ while True:
             m.get("chat", {}).get("id") == CHAT
             and m.get("text", "").split("@")[0] == "/report"
         ):
-            subprocess.run(["/home/ubuntu/monitor/report.sh"], timeout=120)
+            subprocess.run([REPORT], timeout=120)
